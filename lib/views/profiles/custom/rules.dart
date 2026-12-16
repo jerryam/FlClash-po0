@@ -2,6 +2,7 @@ import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/models/clash_config.dart';
+import 'package:fl_clash/models/custom_profile_issues.dart';
 import 'package:fl_clash/pages/editor.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
@@ -93,13 +94,14 @@ class _CustomRulesViewState extends ConsumerState<CustomRulesView> {
       content: encodeRuleList(previous),
       schema: EditorSchema.rules,
       invalidMessage: appLocalizations.ruleListInvalid,
-      apply: (content) {
+      apply: (content) async {
         final rules = <Rule>[];
         try {
-          for (final (:line, :rule) in decodeRuleList(
-            content,
-            previous: previous,
-          )) {
+          final decoded = await decodeRuleList(content, previous: previous);
+          if (!mounted) {
+            throw const QuickEditCancelled();
+          }
+          for (final (:line, :rule) in decoded) {
             if (rule.ruleAction == RuleAction.SUB_RULE) {
               continue;
             }
@@ -227,7 +229,7 @@ class _AddOrEditRuleViewState extends ConsumerState<_AddOrEditRuleView> {
               subtitleBuilder: (context, item) => item.getDesc(context),
             ),
           ],
-          labelBuilder: (item) => item.name,
+          labelBuilder: (item) => item.value,
           selectedOf: (ref) =>
               ref.watch(ruleProvider.select((state) => state.ruleAction)),
           onSelected: (item) => Navigator.of(context).pop(item),
@@ -255,7 +257,7 @@ class _AddOrEditRuleViewState extends ConsumerState<_AddOrEditRuleView> {
           Flexible(
             child: TooltipText(
               text: Text(
-                action.name,
+                action.value,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: context.listTitleStyle.copyWith(
@@ -278,6 +280,7 @@ class _AddOrEditRuleViewState extends ConsumerState<_AddOrEditRuleView> {
     final field = FormRowTextField(
       initialValue: content,
       keyboardType: TextInputType.name,
+      autocorrect: false,
       inputFormatters: TextInputLimits.limit(TextInputLimits.rule),
       onChanged: (value) {
         ref
@@ -396,6 +399,7 @@ class _AddOrEditRuleViewState extends ConsumerState<_AddOrEditRuleView> {
                   items: [
                     for (final name in RuleTarget.ruleTargetNames)
                       if (!groupTypes.containsKey(name)) name,
+                    ...ref.watch(meshOutboundsProvider),
                   ],
                 ),
                 SelectionSection(
@@ -536,7 +540,7 @@ class _AddOrEditRuleViewState extends ConsumerState<_AddOrEditRuleView> {
       confirmationAction: customSaveAction(context, onPressed: _handleSave),
       body: ListView(
         shrinkWrap: true,
-        padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
+        padding: context.listInsets.page().copyWith(
           bottom: 20 + context.bottomInset,
           top: context.sectionsTopPadding,
         ),

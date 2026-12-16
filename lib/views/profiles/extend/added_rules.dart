@@ -29,7 +29,11 @@ class _AddedRulesContentState extends ConsumerState<AddedRulesContent> {
     ]);
     final res = await showFormSheet<Rule>(
       context: context,
-      builder: (_) => RuleForm(rule: rule, exits: exits),
+      builder: (_) => RuleForm(
+        rule: rule,
+        exits: exits,
+        meshOutbounds: ref.read(meshOutboundsProvider),
+      ),
     );
     if (res == null) {
       return;
@@ -101,7 +105,7 @@ class _AddedRulesContentState extends ConsumerState<AddedRulesContent> {
       child: ItemPositionProvider(
         position: ItemPosition.get(index, rules.length),
         child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: 16),
+          margin: context.listInsets.page(),
           child: RuleItem(
             isEditing: selected.isNotEmpty,
             isSelected: selected.contains(rule.id),
@@ -135,7 +139,7 @@ class _AddedRulesContentState extends ConsumerState<AddedRulesContent> {
         slivers: [
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: context.listInsets.page(),
               child: ListHeader(
                 title: appLocalizations.addedRules,
                 caption: appLocalizations.addedRulesAfterScript,
@@ -184,13 +188,13 @@ class _AddedRulesContentState extends ConsumerState<AddedRulesContent> {
           if (addedRules.isNotEmpty)
             const SliverToBoxAdapter(child: ListSectionGap()),
           SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: context.listInsets.page(),
             sliver: SliverToBoxAdapter(
               child: generateGroup([_GlobalAddedRulesItem(_profileId)]),
             ),
           ),
           SliverPadding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: context.listInsets.page(),
             sliver: SliverToBoxAdapter(child: ExitsSection(_profileId)),
           ),
         ],
@@ -268,7 +272,9 @@ class ExitsSection extends ConsumerWidget {
     final own = ref.watch(profileRulesProvider(profileId)).value ?? const [];
     final global = ref.watch(globalRulesProvider).value ?? const [];
     final disabled =
-        ref.watch(profileDisabledRuleIdsProvider(profileId)).value ?? const [];
+        (ref.watch(profileDisabledRuleIdsProvider(profileId)).value ??
+                const <int>[])
+            .toSet();
     return {
       ...customExitsOf([
         ...own,
@@ -331,6 +337,7 @@ class ExitsSection extends ConsumerWidget {
                 items: [
                   for (final name in RuleTarget.ruleTargetNames)
                     if (!groupTypes.containsKey(name)) name,
+                  ...ref.watch(meshOutboundsProvider),
                 ],
               ),
               SelectionSection(
@@ -381,7 +388,9 @@ class ExitsSection extends ConsumerWidget {
   }) {
     bool usable(String? name) =>
         name != null &&
-        (RuleTarget.ruleTargets.contains(name) || names!.contains(name));
+        (RuleTarget.ruleTargets.contains(name) ||
+            ref.watch(meshOutboundsProvider).contains(name) ||
+            names!.contains(name));
     final invalid = names != null && target != null && !usable(target);
     final actual = names == null || (target != null && !invalid)
         ? null
@@ -455,12 +464,22 @@ class _GlobalAddedRulesItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final rules = ref.watch(globalRulesProvider).value ?? const <Rule>[];
     final disabled =
-        ref.watch(profileDisabledRuleIdsProvider(profileId)).value ??
-        const <int>[];
+        (ref.watch(profileDisabledRuleIdsProvider(profileId)).value ??
+                const <int>[])
+            .toSet();
     final enabled = rules.where((rule) => !disabled.contains(rule.id)).length;
     return ListItem.open(
       title: Text(context.appLocalizations.controlGlobalAddedRules),
-      trailing: rules.isEmpty ? null : Text('$enabled/${rules.length}'),
+      trailing: rules.isEmpty
+          ? null
+          : Row(
+              spacing: 2,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('$enabled/${rules.length}'),
+                const GlyphIcon(AppGlyphs.chevronForward),
+              ],
+            ),
       widget: _EditGlobalAddedRules(profileId),
     );
   }
@@ -538,7 +557,7 @@ class _EditGlobalAddedRulesState extends ConsumerState<_EditGlobalAddedRules> {
                 ),
                 if (_query.isEmpty) ...[
                   SliverPadding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    padding: context.listInsets.page(),
                     sliver: SliverToBoxAdapter(
                       child: generateGroup([
                         ListItem.open(
@@ -551,7 +570,7 @@ class _EditGlobalAddedRulesState extends ConsumerState<_EditGlobalAddedRules> {
                   const SliverToBoxAdapter(child: ListSectionGap()),
                 ],
                 SliverPadding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: context.listInsets.page(),
                   sliver: SliverFixedExtentList.builder(
                     itemExtent: ruleItemHeight,
                     itemBuilder: (context, index) {

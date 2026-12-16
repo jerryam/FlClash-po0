@@ -1,6 +1,6 @@
 # FlClash po0
 
-在官方 [FlClash](https://github.com/chen08209/FlClash) 上加了 po0 防火墙自动加白，只做安卓版。
+在官方 [FlClash](https://github.com/concord-net/FlClash) 上加了 po0 防火墙自动加白，只做安卓版。
 加白逻辑参考 [po0fw](https://github.com/w0ven/po0fw) 和 po0-clash 6.x。
 
 ## 用法
@@ -56,10 +56,14 @@ po0 按请求的来源 IP 加白，所以请求必须从手机的真实网络发
 
 1. 取上游最新的正式版标签 `vX.Y.Z`。
 2. 已经合并过、并且这个版本的 Release 上已经有 APK → 什么都不做（只剩标签、没有 APK 的算没发布）。
-3. 否则合并进 `po0`，推送，然后调用 `po0 android` 打出三种 ABI 的 APK，跑完 po0 的测试，
+3. 否则合并进 `po0`（`.github/workflows/` 保留本仓库自己的，上游的 `build.yaml` 另存为 `.github/po0/upstream-build.yaml`，
+   打包时从里面读工具链版本），推送，然后调用 `po0 android` 打出三种 ABI 的 APK，跑完 po0 的测试，
    发布到本仓库的 `vX.Y.Z` Release，说明里附上上游这个版本的更新内容（应用内的更新提示也会显示）。
-4. 合并有冲突 → 这次运行失败（GitHub 会发邮件通知），运行摘要里列出冲突文件，`po0` 不动。
+4. 合并有冲突 → 这次运行失败，运行摘要里列出冲突文件，`po0` 不动。
    解决冲突、推送后手动运行一次这个流程。
+5. 任何一步失败，都会开一个标题是「po0 自动同步失败」的 issue 并指派给仓库所有者；之后有一次成功就自动关掉。
+
+改了工作流想先试：推到别的分支，在那个分支上手动运行。它只合并进那个分支，不发布；`tag` 可以指定合并哪个上游版本。
 
 应用里的「检查更新」看的是本仓库的 Release，所以上游出新版、这边同步发布后，手机上会提示更新。
 只改了 po0 代码、上游没变时，在 Actions 里手动运行 `po0 sync upstream` 并勾选 rebuild，会用同一版本号重新发布
@@ -76,5 +80,5 @@ po0 按请求的来源 IP 加白，所以请求必须从手机的真实网络发
 
 ## 上游的工作流
 
-上游的 `build`、`issue-gate`、`pages` 只对官方仓库有意义，在本仓库的 Actions 页面里停用（Disable workflow）。
-`issue-gate` 会给不按上游模板写的 issue 打标签，每天还会关掉这类 issue。
+上游的 `build`、`issue-gate`、`pages` 只对官方仓库有意义，本仓库不保留这几个文件，合并时也不会带回来。
+而且 GitHub 不允许自动任务推送 `.github/workflows/` 里的改动：留着它们，上游一改，自动同步就会被拒绝（0.9.5 就是这样卡住的）。

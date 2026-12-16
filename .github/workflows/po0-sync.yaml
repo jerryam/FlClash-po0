@@ -1,6 +1,7 @@
 # Merges the latest stable FlClash release into po0 and publishes a po0
 # release of it. A merge conflict fails the run, listing the files in its
-# summary, and changes nothing.
+# summary, and changes nothing. A failed run opens an issue assigned to the
+# owner; the next run that succeeds closes it.
 name: po0 sync upstream
 
 on:
@@ -12,12 +13,20 @@ on:
         description: 'Release the current upstream version again even if already merged'
         type: boolean
         default: false
+      tag:
+        description: 'Upstream tag to merge, vX.Y.Z (empty: the latest stable one)'
+        type: string
+        default: ''
 
+# A run from another branch merges into that branch and releases nothing.
 concurrency:
-  group: po0-sync
+  group: po0-sync-${{ github.ref_name }}
 
 permissions:
   contents: write
+
+env:
+  UPSTREAM: concord-net/FlClash
 
 jobs:
   merge:
@@ -26,10 +35,10 @@ jobs:
       tag: ${{ steps.merge.outputs.tag }}
       ref: ${{ steps.merge.outputs.ref }}
     steps:
-      - name: Checkout po0
+      - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: po0
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
 
       - name: Merge the latest upstream release
@@ -37,47 +46,106 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REBUILD: ${{ inputs.rebuild || false }}
+          WANTED: ${{ inputs.tag }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           # Upstream tags go to their own namespace: this repository's vX.Y.Z
           # tags name the po0 releases, not upstream's commits.
-          git fetch --no-tags https://github.com/chen08209/FlClash.git \
+          git fetch --quiet --no-tags "https://github.com/$UPSTREAM.git" \
             '+refs/tags/*:refs/upstream-tags/*'
           tag="$(git for-each-ref --format='%(refname:strip=2)' refs/upstream-tags \
             | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
-          if [[ -z "$tag" ]]; then
+          if [[ -n "$WANTED" ]]; then
+            if [[ ! "$WANTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::$WANTED is not vX.Y.Z"
+              exit 1
+            fi
+            tag="$WANTED"
+          fi
+          upstream="refs/upstream-tags/$tag"
+          if [[ -z "$tag" ]] || ! git rev-parse --quiet --verify "$upstream^{commit}" > /dev/null; then
             echo "::error::No stable upstream tag found"
             exit 1
           fi
           # A tag left by a failed run, with no APKs on it, is not a release.
           released="$(gh release view "$tag" --json assets \
             -q '[.assets[].name | select(endswith(".apk"))] | length' 2>/dev/null || echo 0)"
-          if git merge-base --is-ancestor "refs/upstream-tags/$tag" HEAD; then
+          if git merge-base --is-ancestor "$upstream" HEAD; then
             if [[ "$released" != 0 && "$REBUILD" != 'true' ]]; then
-              echo "po0 already has $tag and its release"
+              echo "$BRANCH already has $tag and its release"
               exit 0
             fi
           else
-            if ! git merge --no-ff --no-edit \
-              -m "chore: merge upstream FlClash $tag" "refs/upstream-tags/$tag"; then
-              conflicts="$(git diff --name-only --diff-filter=U)"
-              git merge --abort
-              printf '## 合并上游 %s 有冲突\n\npo0 分支没有改动。冲突文件：\n\n```\n%s\n```\n\n解决后推送 po0，再手动运行一次 po0 sync upstream。\n' \
-                "$tag" "$conflicts" >> "$GITHUB_STEP_SUMMARY"
-              echo "::error::Merging $tag conflicts in: $conflicts"
+            git merge --no-ff --no-commit "$upstream" > merge.log 2>&1 || true
+            if ! git rev-parse --quiet --verify MERGE_HEAD > /dev/null; then
+              cat merge.log
+              echo "::error::git could not start the merge of $tag"
               exit 1
             fi
-            git push origin HEAD:po0
+            rm merge.log
+            # This branch keeps its own workflows: upstream's serve only its
+            # repository, and GITHUB_TOKEN may not push a change to one. The
+            # build reads upstream's toolchain from the copy.
+            git rm -rfq .github/workflows
+            git checkout HEAD -- .github/workflows
+            git show "$upstream:.github/workflows/build.yaml" > .github/po0/upstream-build.yaml
+            git add .github/po0/upstream-build.yaml
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ -n "$conflicts" ]]; then
+              printf '## 合并上游 %s 有冲突\n\n%s 分支没有改动。冲突文件：\n\n```\n%s\n```\n\n解决后推送，再手动运行一次 po0 sync upstream。\n' \
+                "$tag" "$BRANCH" "$conflicts" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Merging $tag conflicts in: ${conflicts//$'\n'/ }"
+              exit 1
+            fi
+            git commit --quiet -m "chore: merge upstream FlClash $tag"
+            git push origin "HEAD:refs/heads/$BRANCH"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   release:
     needs: merge
-    if: needs.merge.outputs.tag != ''
+    if: needs.merge.outputs.tag != '' && github.ref_name == 'po0'
     uses: ./.github/workflows/po0-android.yaml
     with:
       tag: ${{ needs.merge.outputs.tag }}
       ref: ${{ needs.merge.outputs.ref }}
+
+  # One open issue at a time, so a failure that repeats every 6 hours is
+  # reported once.
+  report:
+    needs: [merge, release]
+    if: always() && github.ref_name == 'po0'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILED: ${{ contains(needs.*.result, 'failure') }}
+          CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+        run: |
+          set -euo pipefail
+          title='po0 自动同步失败'
+          export title
+          open="$(gh api "repos/$GH_REPO/issues?state=open&per_page=100" \
+            -q '.[] | select(.user.login == "github-actions[bot]" and .title == env.title) | .number')"
+          if [[ "$FAILED" == 'true' ]]; then
+            if [[ -n "$open" ]]; then
+              echo "Already reported in issue $open"
+              exit 0
+            fi
+            gh issue create --title "$title" --assignee "$OWNER" --body \
+              "手机上的 FlClash po0 暂时收不到新版本，直到这个问题解决。失败原因见：$RUN"
+          elif [[ "$CANCELLED" != 'true' ]]; then
+            for number in $open; do
+              gh issue close "$number" --comment "已恢复：$RUN"
+            done
+          fi

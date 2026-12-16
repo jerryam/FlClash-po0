@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:fl_clash/common/app_localizations.dart';
+import 'package:fl_clash/common/app_update.dart';
 import 'package:fl_clash/common/exception.dart';
 import 'package:fl_clash/common/l10n_labels.dart';
 import 'package:fl_clash/common/request.dart';
@@ -69,6 +70,14 @@ class _TestScripts extends Scripts {
 
 class _RecordingScriptsAction extends ScriptsAction {
   final updated = <Script>[];
+  final attempts = <String>[];
+  bool accept = false;
+
+  @override
+  Future<bool> save(String label, String text, {int? id, String? url}) async {
+    attempts.add(label);
+    return accept;
+  }
 
   @override
   Future<void> updateScript(Script script) async {
@@ -119,6 +128,7 @@ ProviderContainer _containerFor(
 
   final container = ProviderContainer(
     overrides: [
+      initProvider.overrideWithBuild((_, _) => true),
       profilesProvider.overrideWith(
         profiles == null ? TestProfiles.new : () => TestProfiles(profiles),
       ),
@@ -255,6 +265,22 @@ void main() {
 
     expect(find.byType(AboutView), findsOneWidget);
     expect(find.text('Telegram'), findsOneWidget);
+    final neutralPlate = find.ancestor(
+      of: find.byGlyph(AppGlyphs.code),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is SizedBox && widget.width == 40 && widget.height == 40,
+      ),
+    );
+    expect(neutralPlate, findsOneWidget);
+    expect(find.byType(GlyphBadge), findsNothing);
+
+    container
+        .read(themeSettingProvider.notifier)
+        .update((state) => state.copyWith(filledPrefixIcons: true));
+    await tester.pump();
+    expect(find.byType(GlyphBadge), findsNWidgets(6));
+    expectVariedGlyphSections([4]);
     final hero = find.byWidgetPredicate(
       (widget) => widget.runtimeType.toString() == '_AboutHero',
     );
@@ -271,6 +297,143 @@ void main() {
         await tester.pump();
       }
     }
+    expect(tester.takeException(), null);
+  });
+
+  group('about view update check', () {
+    Future<ProviderContainer> pumpAbout(WidgetTester tester) async {
+      final container = _containerFor(tester, size: const Size(1400, 2000));
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const TestApp(child: AboutView()),
+        ),
+      );
+      await tester.pump();
+      return container;
+    }
+
+    testWidgets('spins while any check runs and only then', (tester) async {
+      final container = await pumpAbout(tester);
+
+      expect(
+        tester.widget<LoadingBar>(find.byType(LoadingBar)).active,
+        isFalse,
+      );
+
+      container.read(appUpdateStateProvider.notifier).value =
+          const UpdateChecking(user: false);
+      await tester.pump();
+
+      expect(tester.widget<LoadingBar>(find.byType(LoadingBar)).active, isTrue);
+
+      container.read(appUpdateStateProvider.notifier).value = const UpdateReady(
+        'v9.9.9',
+        '/tmp/update',
+      );
+      await tester.pump();
+
+      expect(
+        tester.widget<LoadingBar>(find.byType(LoadingBar)).active,
+        isFalse,
+      );
+    });
+
+    testWidgets('opens the update in front even with a stopped core', (
+      tester,
+    ) async {
+      final container = await pumpAbout(tester);
+      container.read(coreStatusProvider.notifier).value =
+          CoreStatus.disconnected;
+      container.read(appUpdateStateProvider.notifier).value = const UpdateReady(
+        'v9.9.9',
+        '/tmp/update',
+      );
+
+      await tester.tap(find.text(currentAppLocalizations.checkUpdate));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(currentAppLocalizations.installUpdate).hitTestable(),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('opens the update card instead of asking again', (
+      tester,
+    ) async {
+      final container = await pumpAbout(tester);
+      container.read(appUpdateStateProvider.notifier).value = const UpdateReady(
+        'v9.9.9',
+        '/tmp/update',
+      );
+
+      await tester.tap(find.text(currentAppLocalizations.checkUpdate));
+      await tester.pumpAndSettle();
+
+      expect(find.text(currentAppLocalizations.installUpdate), findsOneWidget);
+      expect(
+        container.read(appUpdateStateProvider),
+        isA<UpdateReady>(),
+        reason: 'the check left the download alone',
+      );
+    });
+  });
+
+  testWidgets('about view sets updates between the hero and more', (
+    tester,
+  ) async {
+    final container = _containerFor(tester, size: const Size(1400, 2000));
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const TestApp(child: AboutView()),
+      ),
+    );
+    await tester.pump();
+    final l10n = currentAppLocalizations;
+    final hero = find.byWidgetPredicate(
+      (widget) => widget.runtimeType.toString() == '_AboutHero',
+    );
+    final update = tester.getRect(find.widgetWithText(ListHeader, l10n.update));
+    expect(update.top, greaterThan(tester.getRect(hero).bottom));
+    expect(
+      update.bottom,
+      lessThan(tester.getRect(find.text(l10n.autoCheckUpdate)).top),
+    );
+    expect(
+      tester.getRect(find.text(l10n.autoCheckUpdate)).top,
+      lessThan(tester.getRect(find.text(l10n.updateChannel)).top),
+    );
+    expect(
+      tester.getRect(find.text(l10n.updateChannel)).bottom,
+      lessThan(tester.getRect(find.widgetWithText(ListHeader, l10n.more)).top),
+    );
+    expect(find.byGlyph(AppGlyphs.autoCheckUpdate), findsOneWidget);
+    expect(find.byGlyph(AppGlyphs.updateChannel), findsOneWidget);
+    final titleStart = tester.getRect(find.text(l10n.project)).left;
+    expect(tester.getRect(find.text(l10n.autoCheckUpdate)).left, titleStart);
+    expect(tester.getRect(find.text(l10n.updateChannel)).left, titleStart);
+    expect(container.read(appSettingProvider).autoCheckUpdate, isTrue);
+    await tester.tap(
+      find.descendant(
+        of: find.widgetWithText(ListItem, l10n.autoCheckUpdate),
+        matching: find.byType(Switch),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(container.read(appSettingProvider).autoCheckUpdate, isFalse);
+
+    expect(
+      container.read(appSettingProvider).updateChannel,
+      UpdateChannel.stable,
+    );
+    await tester.tap(find.text(l10n.updateChannel));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(l10n.updateChannelPre));
+    await tester.pumpAndSettle();
+    expect(container.read(appSettingProvider).updateChannel, UpdateChannel.pre);
+    expect(find.text(l10n.updateChannelPre), findsOneWidget);
     expect(tester.takeException(), null);
   });
 
@@ -356,13 +519,17 @@ void main() {
     expect(find.text('Import from file'), findsOneWidget);
   });
 
-  testWidgets('a new script asks before a name alone is discarded', (
+  testWidgets('a name-only script asks on back and allows retry', (
     tester,
   ) async {
     await tester.runAsync(initEditorNative);
+    final action = _RecordingScriptsAction();
     final container = _containerFor(
       tester,
-      overrides: [scriptsProvider.overrideWith(() => _TestScripts(const []))],
+      overrides: [
+        scriptsProvider.overrideWith(() => _TestScripts(const [])),
+        scriptsActionProvider.overrideWith(() => action),
+      ],
     );
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -388,6 +555,16 @@ void main() {
     await settle(tester, 12);
 
     expect(find.text('Save the changes?'), findsOneWidget);
+    await tester.tap(find.text(currentAppLocalizations.confirm));
+    await settle(tester, 12);
+    expect(action.attempts, ['Named']);
+    expect(find.byType(EditorPage), findsOneWidget);
+
+    action.accept = true;
+    await tester.tap(find.byTooltip(currentAppLocalizations.save));
+    await settle(tester, 12);
+    expect(action.attempts, ['Named', 'Named']);
+    expect(find.byType(EditorPage), findsNothing);
   });
 
   testWidgets('scripts view offers sync only for scripts with a source URL', (
@@ -712,6 +889,30 @@ void main() {
       final exit = tester.getRect(exitRow('Media'));
       expect(exit.left, global.left);
       expect(exit.right, global.right);
+    });
+
+    testWidgets('the global added rules row ends its count in a chevron at '
+        'the margin, as an open row does', (tester) async {
+      final global = currentAppLocalizations.controlGlobalAddedRules;
+      await pumpExits(
+        tester,
+        profile: Profile.normal(),
+        global: [exitRule(1, 'Media')],
+      );
+
+      final row = tester.getRect(exitRow(global));
+      final chevron = tester.getRect(
+        find.descendant(
+          of: exitRow(global),
+          matching: find.byGlyph(AppGlyphs.chevronForward),
+        ),
+      );
+      final insets = tester.element(exitRow(global)).listInsets;
+      expect(
+        chevron.right,
+        row.right - insets.trailing + ListItem.chevronInset,
+      );
+      expect(tester.getRect(find.text('1/1')).right, lessThan(chevron.left));
     });
 
     testWidgets('the global added rules row sits under the header as a first '
