@@ -5,8 +5,10 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.security.KeyStore
@@ -18,7 +20,12 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 
 /** Nothing would leave on the physical network, so nothing is sent: any other route could whitelist a proxy node. */
 internal class Po0RouteUnavailable(message: String) : IOException(message)
@@ -116,28 +123,52 @@ private fun readToEnd(input: InputStream): ByteArray {
  * Talks to the po0 API over sockets it opens itself, which [prepare] marks to
  * bypass the VPN before they connect.
  */
-internal class Po0Client(private val prepare: (Socket) -> Unit) {
-    private class Connection(val socket: SSLSocket) {
+internal class Po0Client(
+    private val server: SocketAddress = InetSocketAddress(PO0_API_HOST, 443),
+    private val secure: (Socket) -> Socket = ::secureSocket,
+    private val nanoTime: () -> Long = System::nanoTime,
+    private val prepare: (Socket) -> Unit,
+) {
+    private class Connection(private val raw: Socket, val socket: Socket, val openedAt: Long) {
         val input = BufferedInputStream(socket.inputStream)
-        val output = socket.outputStream
-        var lastUsed = System.nanoTime()
+        val output: OutputStream = socket.outputStream
+        var lastUsed = openedAt
+
+        // The raw socket goes first, so closing the TLS one has nothing left to send or wait for.
+        fun close() {
+            runCatching { raw.close() }
+            runCatching { socket.close() }
+        }
     }
 
-    @Volatile
+    private val lock = Any()
     private var connection: Connection? = null
+    private var opening: Socket? = null
 
-    suspend fun check(token: String): Po0Result =
-        call(token, "GET", pathOf(token), attempts = 1, timeoutMs = CHECK_TIMEOUT_MS)
+    /** Whether a connection is up, as opposed to none or one still being set up. */
+    val connected: Boolean
+        get() = synchronized(lock) { connection != null }
+
+    suspend fun check(token: String, timeouts: Po0Timeouts = Po0Timeouts()): Po0Result =
+        call(token, "GET", pathOf(token), attempts = 1, timeouts)
 
     /** The server treats a listed /24 as done, so a retry is safe. */
-    suspend fun add(token: String): Po0Result =
-        call(token, "POST", pathOf(token) + "/add", attempts = 3, timeoutMs = ADD_TIMEOUT_MS)
+    suspend fun add(token: String, timeouts: Po0Timeouts = Po0Timeouts()): Po0Result =
+        call(token, "POST", pathOf(token) + "/add", attempts = 3, timeouts.copy(answerMs = ADD_TIMEOUT_MS))
 
-    /** Safe from any thread: closing the socket also fails a request waiting on it. */
+    /**
+     * Safe from any thread: closing the socket also fails a request waiting on
+     * it, or still connecting. Cancel the caller first to keep it from trying again.
+     */
     fun reset() {
-        val current = connection ?: return
-        connection = null
-        runCatching { current.socket.close() }
+        val (connected, connecting) = synchronized(lock) {
+            (connection to opening).also {
+                connection = null
+                opening = null
+            }
+        }
+        connected?.close()
+        runCatching { connecting?.close() }
     }
 
     private fun pathOf(token: String) = "/api/firewall/" + URLEncoder.encode(token, "UTF-8")
@@ -147,13 +178,15 @@ internal class Po0Client(private val prepare: (Socket) -> Unit) {
         method: String,
         path: String,
         attempts: Int,
-        timeoutMs: Int,
+        timeouts: Po0Timeouts,
     ): Po0Result {
+        val job = currentCoroutineContext().job
         var lastError: String? = null
         for (attempt in 1..attempts) {
             if (attempt > 1) delay(RETRY_DELAY_MS * (attempt - 1))
+            job.ensureActive()
             try {
-                val response = send(method, path, timeoutMs)
+                val response = send(job, method, path, timeouts)
                 if (isTransientPo0Response(response.status, response.body)) {
                     lastError = "HTTP ${response.status}"
                     continue
@@ -169,6 +202,7 @@ internal class Po0Client(private val prepare: (Socket) -> Unit) {
                 reset()
             }
         }
+        job.ensureActive()
         return Po0Result(
             Po0ResultType.ERROR,
             System.currentTimeMillis(),
@@ -177,36 +211,49 @@ internal class Po0Client(private val prepare: (Socket) -> Unit) {
     }
 
     @Synchronized
-    private fun send(method: String, path: String, timeoutMs: Int): HttpResponse {
-        val pooled = connection?.takeIf { System.nanoTime() - it.lastUsed < IDLE_TIMEOUT_NS }
+    private fun send(job: Job, method: String, path: String, timeouts: Po0Timeouts): HttpResponse {
+        val pooled = synchronized(lock) { connection }?.takeIf(::isFresh)
         if (pooled == null) reset()
         try {
-            return exchange(pooled ?: open(), method, path, timeoutMs)
+            return exchange(pooled ?: open(job, timeouts.connectMs), method, path, timeouts.answerMs)
         } catch (error: IOException) {
             reset()
             // The server may have closed an idle pooled connection.
             if (pooled == null || error is Po0RouteUnavailable || error is SocketTimeoutException) throw error
         }
-        return exchange(open(), method, path, timeoutMs)
+        return exchange(open(job, timeouts.connectMs), method, path, timeouts.answerMs)
     }
 
-    private fun open(): Connection {
+    // A connection stays on the network it was opened on, where it keeps seeing the old exit
+    // after the phone has moved to another network, so even a busy one is not kept for long.
+    private fun isFresh(connection: Connection): Boolean {
+        val now = nanoTime()
+        return now - connection.lastUsed < IDLE_TIMEOUT_NS && now - connection.openedAt < MAX_AGE_NS
+    }
+
+    private fun open(job: Job, connectMs: Int): Connection {
         val raw = Socket()
         try {
             // Setting an option creates the descriptor, which protect() needs.
-            raw.soTimeout = CHECK_TIMEOUT_MS
+            raw.soTimeout = connectMs
+            synchronized(lock) { opening = raw }
+            // A reset before that line missed this socket, but its caller was cancelled first.
+            job.ensureActive()
             prepare(raw)
-            raw.connect(InetSocketAddress(PO0_API_HOST, 443), CONNECT_TIMEOUT_MS)
-            val ssl = sslContext.socketFactory.createSocket(raw, PO0_API_HOST, 443, true) as SSLSocket
-            ssl.startHandshake()
-            if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(PO0_API_HOST, ssl.session)) {
-                ssl.close()
-                throw SSLPeerUnverifiedException("证书不属于 $PO0_API_HOST")
+            raw.connect(server, connectMs)
+            val opened = Connection(raw, secure(raw), nanoTime())
+            synchronized(lock) {
+                opening = null
+                connection = opened
             }
-            return Connection(ssl).also { connection = it }
+            return opened
         } catch (error: Exception) {
+            synchronized(lock) { opening = null }
             runCatching { raw.close() }
-            throw error as? IOException ?: IOException(error.message, error)
+            throw when (error) {
+                is IOException, is CancellationException -> error
+                else -> IOException(error.message, error)
+            }
         }
     }
 
@@ -224,24 +271,33 @@ internal class Po0Client(private val prepare: (Socket) -> Unit) {
         target.output.write(request.toByteArray(Charsets.US_ASCII))
         target.output.flush()
         val response = readHttpResponse(target.input)
-        target.lastUsed = System.nanoTime()
+        target.lastUsed = nanoTime()
         if (!response.keepAlive) reset()
         return response
     }
 
     companion object {
-        private const val CHECK_TIMEOUT_MS = 5_000
         private const val ADD_TIMEOUT_MS = 20_000
-        private const val CONNECT_TIMEOUT_MS = 5_000
         private const val RETRY_DELAY_MS = 1_500L
         private const val IDLE_TIMEOUT_NS = 25_000_000_000L
-
-        private val sslContext: SSLContext by lazy {
-            SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf(Po0TrustManager()), null)
-            }
-        }
+        private const val MAX_AGE_NS = 15_000_000_000L
     }
+}
+
+private val sslContext: SSLContext by lazy {
+    SSLContext.getInstance("TLS").apply {
+        init(null, arrayOf(Po0TrustManager()), null)
+    }
+}
+
+private fun secureSocket(raw: Socket): Socket {
+    val ssl = sslContext.socketFactory.createSocket(raw, PO0_API_HOST, 443, true) as SSLSocket
+    ssl.startHandshake()
+    if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(PO0_API_HOST, ssl.session)) {
+        ssl.close()
+        throw SSLPeerUnverifiedException("证书不属于 $PO0_API_HOST")
+    }
+    return ssl
 }
 
 /** The system roots, plus ISRG Root X1 for the Android 7 devices that lack it. */

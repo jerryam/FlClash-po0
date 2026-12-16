@@ -282,7 +282,7 @@ class Po0View extends ConsumerWidget {
         ),
         ListItem.toggle(
           title: const Text('稳定时放慢检查'),
-          subtitle: const Text('出口连续几次都已加白时逐步放慢到每分钟一次，网络切换、亮屏或手动加白后恢复'),
+          subtitle: const Text('检查结果连续几次没变时逐步放慢到每分钟一次，网络切换、亮屏或手动加白后恢复'),
           value: settings.adaptive,
           onChanged: (value) {
             unawaited(

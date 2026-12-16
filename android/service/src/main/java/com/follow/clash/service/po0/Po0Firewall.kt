@@ -11,18 +11,31 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.content.getSystemService
 import com.follow.clash.common.GlobalState
 import com.follow.clash.common.registerReceiverCompat
+import com.follow.clash.core.Core
 import com.google.gson.JsonObject
 import java.net.Socket
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -41,13 +54,17 @@ import kotlinx.coroutines.withTimeoutOrNull
 object Po0Firewall {
     private const val PREFERENCES = "po0"
     private const val SETTINGS_KEY = "settings"
-    private const val NETWORK_DELAY_MS = 1_000L
+    private const val NETWORK_DELAY_MS = 300L
+    private const val OTHER_NETWORK_DELAY_MS = 2_000L
     private const val SERVICE_DELAY_MS = 2_000L
+    private const val PARALLEL_TOKENS = 4
+    private const val RECONNECT_WAIT_MS = 500L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val lock = Any()
-    private val client = Po0Client(::prepareSocket)
+    private val requests = Dispatchers.IO.limitedParallelism(PARALLEL_TOKENS)
+    private val clients = mutableMapOf<String, Po0Client>()
     private val status = MutableStateFlow(Po0Status())
     private val logs = MutableSharedFlow<String>(
         extraBufferCapacity = 32,
@@ -64,6 +81,11 @@ object Po0Firewall {
     private var uiCount = 0
     private val schedule = Po0Schedule()
     private val networkStates = mutableMapOf<Network, NetworkState>()
+    private var bestNetwork: Network? = null
+    private var watchingBest = false
+    private val unlisted = mutableSetOf<String>()
+    private val reconnects = Po0Reconnects()
+    private var round: Job? = null
 
     private data class NetworkState(val validated: Boolean = false, val addresses: List<String> = emptyList())
 
@@ -79,12 +101,16 @@ object Po0Firewall {
     fun updateSettings(json: String): String {
         ensureStarted()
         val next = Po0Settings.fromJson(json)
-        synchronized(lock) {
+        val dropped = synchronized(lock) {
             settings = next
             schedule.settingsChanged()
             val tokens = next.tokens.map { it.token }.toSet()
             status.update { it.copy(results = it.results.filterKeys(tokens::contains)) }
+            (clients.keys - tokens).mapNotNull(clients::remove)
         }
+        // A round still using a removed token's client could open it again.
+        if (dropped.isNotEmpty()) interruptRound()
+        dropped.forEach(Po0Client::reset)
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
             .edit()
             .putString(SETTINGS_KEY, next.toJson())
@@ -123,13 +149,13 @@ object Po0Firewall {
     internal fun attachService(service: Service) {
         ensureStarted()
         synchronized(lock) { services.add(service) }
-        client.reset()
+        interruptRound()
         kick(SERVICE_DELAY_MS)
     }
 
     internal fun detachService(service: Service) {
         synchronized(lock) { services.remove(service) }
-        client.reset()
+        interruptRound()
         kick(SERVICE_DELAY_MS)
     }
 
@@ -162,6 +188,19 @@ object Po0Firewall {
         context.registerReceiverCompat(screenReceiver, filter)
         runCatching { connectivity?.registerNetworkCallback(networkRequest, networkCallback) }
             .onFailure { log("无法监听网络变化：$it", warning = true) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            synchronized(lock) { watchingBest = true }
+            runCatching {
+                connectivity?.registerBestMatchingNetworkCallback(
+                    networkRequest,
+                    bestNetworkCallback,
+                    Handler(Looper.getMainLooper()),
+                )
+            }.onFailure {
+                synchronized(lock) { watchingBest = false }
+                log("无法监听网络切换：$it", warning = true)
+            }
+        }
         scope.launch { loop() }
     }
 
@@ -176,7 +215,7 @@ object Po0Firewall {
 
     private fun onScreen(on: Boolean) {
         if (!synchronized(lock) { schedule.screen(on) }) return
-        client.reset()
+        interruptRound()
         kick()
     }
 
@@ -198,25 +237,91 @@ object Po0Firewall {
         }
 
         override fun onLost(network: Network) {
-            val known = synchronized(lock) { networkStates.remove(network) != null }
-            if (known) onNetworkChanged()
+            val changed = synchronized(lock) {
+                networkStates.remove(network) != null && (bestNetwork == null || bestNetwork == network)
+            }
+            if (changed) onNetworkChanged()
+        }
+    }
+
+    // The system can move to another network while the one it leaves stays up and unchanged, as
+    // from a weak Wi-Fi to mobile data. The request excludes VPNs, so this is the network under ours.
+    private val bestNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val changed = synchronized(lock) { (bestNetwork != network).also { bestNetwork = network } }
+            if (changed) onNetworkChanged()
+        }
+
+        override fun onLost(network: Network) {
+            synchronized(lock) { if (bestNetwork == network) bestNetwork = null }
         }
     }
 
     private fun updateNetwork(network: Network, change: (NetworkState) -> NetworkState) {
-        val changed = synchronized(lock) {
+        var changed = false
+        var usable = false
+        var other = false
+        synchronized(lock) {
             val previous = networkStates[network]
             val next = change(previous ?: NetworkState())
             networkStates[network] = next
-            previous != next
+            if (!watchingBest) {
+                changed = previous != next
+            } else if (network == bestNetwork) {
+                changed = previous?.addresses.orEmpty() != next.addresses
+                usable = next.validated && previous?.validated != true
+            } else {
+                other = previous != next
+            }
         }
-        if (changed) onNetworkChanged()
+        when {
+            changed -> onNetworkChanged()
+            usable -> onNetworkUsable()
+            other -> onOtherNetworkChanged()
+        }
     }
 
     private fun onNetworkChanged() {
-        client.reset()
-        synchronized(lock) { schedule.networkChanged() }
+        synchronized(lock) {
+            schedule.networkChanged()
+            reconnects.networkChanged()
+        }
+        interruptRound()
         kick(NETWORK_DELAY_MS, debounce = true)
+    }
+
+    /** A switch to this network is reported apart; should that not come, a look over new connections finds it. */
+    private fun onOtherNetworkChanged() {
+        val idle = synchronized(lock) { if (round == null) clients.values.toList() else emptyList() }
+        idle.forEach(Po0Client::reset)
+        kick(OTHER_NETWORK_DELAY_MS)
+    }
+
+    /**
+     * The network in use got through to the internet. After a switch, waiting
+     * longer to connect is pointless now; otherwise it was cut off in between,
+     * as when a router redials, and may have come back with another exit.
+     */
+    private fun onNetworkUsable() {
+        val (switching, connected) = synchronized(lock) {
+            schedule.afterSwitch to clients.values.any { it.connected }
+        }
+        when {
+            !switching -> onNetworkChanged()
+            !connected -> {
+                interruptRound()
+                kick()
+            }
+        }
+    }
+
+    /** Drops the connections, and the round using them: it would wait out a network that is gone. */
+    private fun interruptRound() {
+        val open = synchronized(lock) {
+            round?.cancel()
+            clients.values.toList()
+        }
+        open.forEach(Po0Client::reset)
     }
 
     private fun prepareSocket(socket: Socket) {
@@ -238,45 +343,90 @@ object Po0Firewall {
             when {
                 wait == null -> wake.receive()
                 wait > 0 -> withTimeoutOrNull(wait) { wake.receive() }
-                else -> try {
-                    round()
-                } catch (error: Exception) {
-                    log("检查出错：$error", warning = true)
-                    finish(failed = true, listedExits = null)
-                }
+                else -> runRound()
             }
         }
     }
 
+    private suspend fun runRound() {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                round()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log("检查出错：$error", warning = true)
+                finish(settled = null)
+            }
+        }
+        synchronized(lock) { round = job }
+        job.join()
+        synchronized(lock) {
+            round = null
+            if (job.isCancelled) schedule.abandonRound()
+        }
+    }
+
     private suspend fun round() {
+        val timeouts: Po0Timeouts
         val tokens = synchronized(lock) {
             schedule.startRound()
+            timeouts = schedule.timeouts
             if (!shouldRun) {
                 status.update { it.copy(busy = false) }
                 return
             }
             settings.activeTokens
         }
-        val results = tokens.map { entry ->
-            val result = try {
-                whitelist(entry)
-            } catch (error: Po0RouteUnavailable) {
-                Po0Result(Po0ResultType.ERROR, System.currentTimeMillis(), message = error.message)
+        val firstListed = CompletableDeferred<Unit>()
+        val results = coroutineScope {
+            // One slow token does not keep the others' connections waiting.
+            val early = launch {
+                firstListed.await()
+                delay(RECONNECT_WAIT_MS)
+                reconnect()
             }
-            put(entry, result)
-            result
+            tokens.map { entry ->
+                async(requests) {
+                    val result = try {
+                        whitelist(entry, timeouts)
+                    } catch (error: Po0RouteUnavailable) {
+                        Po0Result(Po0ResultType.ERROR, System.currentTimeMillis(), message = error.message)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    put(entry, result)
+                    if (result.type == Po0ResultType.APPLIED && noteListed(entry)) firstListed.complete(Unit)
+                    result
+                }
+            }.awaitAll().also { early.cancel() }
         }
-        val listedExits = results
-            .takeIf { list -> list.all { it.type == Po0ResultType.APPLIED } }
-            ?.map { po0C24Of(it.currentIp.orEmpty()) }
-            ?.toSet()
-        finish(results.any { it.type == Po0ResultType.ERROR }, listedExits)
+        reconnect()
+        finish(po0SettledState(results))
     }
 
-    private suspend fun whitelist(entry: Po0Token): Po0Result {
-        val checked = client.check(entry.token)
+    /** Whether this is news: the token's exit was found missing before. */
+    private fun noteListed(entry: Po0Token): Boolean = synchronized(lock) {
+        unlisted.remove(entry.token).also { if (it) reconnects.listed() }
+    }
+
+    /**
+     * The Core reconnects right after a network change, before the exit is
+     * listed. po0 drops those attempts, and each would sit out its own timeout.
+     */
+    private fun reconnect() {
+        val due = synchronized(lock) {
+            reconnects.take(now(), allowed = schedule.afterSwitch && services.isNotEmpty())
+        }
+        if (due) Core.resetNetwork()
+    }
+
+    private suspend fun whitelist(entry: Po0Token, timeouts: Po0Timeouts): Po0Result {
+        val client = synchronized(lock) { clients.getOrPut(entry.token) { Po0Client(prepare = ::prepareSocket) } }
+        val checked = client.check(entry.token, timeouts)
         if (checked.type != Po0ResultType.NOT_APPLIED) return checked
-        val added = client.add(entry.token)
+        // Kept through a cut-short round: its add may have arrived, and the next one finds the exit listed.
+        synchronized(lock) { unlisted += entry.token }
+        val added = client.add(entry.token, timeouts)
         if (added.type == Po0ResultType.APPLIED) {
             log("${entry.label}：已加白 ${po0C24Of(added.currentIp.orEmpty())}")
             return added
@@ -297,9 +447,9 @@ object Po0Firewall {
         }
     }
 
-    private fun finish(failed: Boolean, listedExits: Set<String>?) {
+    private fun finish(settled: Set<String>?) {
         synchronized(lock) {
-            schedule.finishRound(now(), failed, listedExits, settings, shouldRun)
+            schedule.finishRound(now(), failed = settled == null, settled, settings, shouldRun)
             val tokens = settings.tokens.map { it.token }.toSet()
             status.update {
                 it.copy(

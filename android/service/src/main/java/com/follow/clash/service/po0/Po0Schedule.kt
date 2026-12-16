@@ -9,13 +9,21 @@ internal class Po0Schedule {
     var screenOn = true
         private set
 
+    val timeouts: Po0Timeouts
+        get() = if (pendingNetwork) po0SwitchTimeouts(failures) else Po0Timeouts()
+
+    /** The network changed, and no round has got through for every token since. */
+    val afterSwitch: Boolean
+        get() = pendingNetwork
+
     private var failures = 0
     private var pendingNetwork = false
+    private var roundManual = false
     private var screenOffRetries = 0
     private var networkGeneration = 0
     private var roundGeneration = 0
     private var steadyRounds = 0
-    private var steadyExits: Set<String>? = null
+    private var steadyState: Set<String>? = null
 
     fun cancel() {
         dueAt = null
@@ -60,30 +68,38 @@ internal class Po0Schedule {
 
     fun startRound() {
         dueAt = null
+        roundManual = manualPending
         manualPending = false
         roundGeneration = networkGeneration
     }
 
-    /** [listedExits]: the exits' /24s when every token found its exit listed, else null. */
-    fun finishRound(now: Long, failed: Boolean, listedExits: Set<String>?, settings: Po0Settings, active: Boolean) {
+    /** The round was cut short: a manual run it was serving is left to the next one. */
+    fun abandonRound() {
+        manualPending = manualPending || roundManual
+        roundManual = false
+    }
+
+    /** [settled] is what [po0SettledState] made of the round. */
+    fun finishRound(now: Long, failed: Boolean, settled: Set<String>?, settings: Po0Settings, active: Boolean) {
         val roundSawCurrentNetwork = roundGeneration == networkGeneration
+        roundManual = false
         failures = if (failed) failures + 1 else 0
         if (!failed && roundSawCurrentNetwork) {
             pendingNetwork = false
             screenOffRetries = 0
         }
-        val steady = roundSawCurrentNetwork && listedExits != null
+        val steady = roundSawCurrentNetwork && settled != null
         steadyRounds = when {
             !steady -> 0
-            listedExits == steadyExits -> steadyRounds + 1
+            settled == steadyState -> steadyRounds + 1
             else -> 1
         }
-        steadyExits = listedExits.takeIf { steady }
+        steadyState = settled.takeIf { steady }
         if (dueAt != null || !active) return
-        val delay = if (settings.adaptive && failures == 0) {
-            po0RelaxedDelayMs(settings.interval, steadyRounds)
-        } else {
-            po0NextDelayMs(settings.interval, failures)
+        val delay = when {
+            failures > 0 && pendingNetwork -> po0SwitchRetryDelayMs(settings.interval, failures)
+            failures == 0 && settings.adaptive -> po0RelaxedDelayMs(settings.interval, steadyRounds)
+            else -> po0NextDelayMs(settings.interval, failures)
         }
         dueAt = when {
             screenOn -> now + delay
@@ -96,6 +112,35 @@ internal class Po0Schedule {
     }
 
     private companion object {
-        const val SCREEN_OFF_RETRIES = 5
+        const val SCREEN_OFF_RETRIES = 12
+    }
+}
+
+/**
+ * Whether the Core should drop its connections now that a token's exit got
+ * listed: once per network change, and again only for a token right behind.
+ */
+internal class Po0Reconnects {
+    private var due = false
+    private var lastAt: Long? = null
+
+    fun networkChanged() {
+        lastAt = null
+    }
+
+    fun listed() {
+        due = true
+    }
+
+    fun take(now: Long, allowed: Boolean): Boolean {
+        val last = lastAt
+        val take = due && allowed && (last == null || now - last < REPEAT_WITHIN_MS)
+        due = false
+        if (take && last == null) lastAt = now
+        return take
+    }
+
+    private companion object {
+        const val REPEAT_WITHIN_MS = 3_000L
     }
 }

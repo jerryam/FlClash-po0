@@ -15,7 +15,11 @@ internal const val PO0_MAX_INTERVAL = 3600
 internal const val PO0_DEFAULT_INTERVAL = 5
 internal const val PO0_MAX_BACKOFF_MS = 30_000L
 internal const val PO0_RELAXED_MAX_MS = 60_000L
+internal const val PO0_TIMEOUT_MS = 5_000
 private const val PO0_STEADY_ROUNDS = 3
+private val PO0_SWITCH_RETRY_DELAYS_MS = longArrayOf(300, 300, 600, 1_000, 1_000, 2_000, 3_000)
+private const val PO0_SWITCH_CONNECT_MS = 1_000
+private const val PO0_SWITCH_ANSWER_MS = 2_000
 
 private val tokenPattern = Regex("^pgnfw_[^\\s,|;@/?#&]+$")
 
@@ -171,7 +175,29 @@ internal fun po0NextDelayMs(intervalSeconds: Int, failures: Int): Long {
     return (interval shl minOf(failures, 4)).coerceAtMost(PO0_MAX_BACKOFF_MS)
 }
 
-/** From the third round in a row that found the same exits listed, 2/4/8… times the interval, at most a minute. */
+/** After a network change the first failures are retried almost at once, then [po0NextDelayMs] takes over. */
+internal fun po0SwitchRetryDelayMs(intervalSeconds: Int, failures: Int): Long =
+    PO0_SWITCH_RETRY_DELAYS_MS.getOrNull(failures - 1)
+        ?: po0NextDelayMs(intervalSeconds, failures - PO0_SWITCH_RETRY_DELAYS_MS.size)
+
+internal data class Po0Timeouts(val connectMs: Int = PO0_TIMEOUT_MS, val answerMs: Int = PO0_TIMEOUT_MS)
+
+/** A network that just came up drops packets, so trying again beats waiting; a slow one gets more time each try. */
+internal fun po0SwitchTimeouts(failures: Int) = Po0Timeouts(
+    connectMs = (PO0_SWITCH_CONNECT_MS + failures * 1_000).coerceAtMost(PO0_TIMEOUT_MS),
+    answerMs = (PO0_SWITCH_ANSWER_MS + failures * 1_000).coerceAtMost(PO0_TIMEOUT_MS),
+)
+
+/**
+ * What a round found, when asking again soon would find the same: each token
+ * listed, refused, or with its firewall off. Null when one still needs work.
+ */
+internal fun po0SettledState(results: List<Po0Result>): Set<String>? = results
+    .takeIf { list -> list.none { it.type == Po0ResultType.ERROR || it.type == Po0ResultType.NOT_APPLIED } }
+    ?.map { "${it.type.wire} ${po0C24Of(it.currentIp.orEmpty())}" }
+    ?.toSet()
+
+/** From the third round in a row that found the same, 2/4/8… times the interval, at most a minute. */
 internal fun po0RelaxedDelayMs(intervalSeconds: Int, steadyRounds: Int): Long {
     val interval = intervalSeconds * 1000L
     val doublings = steadyRounds - PO0_STEADY_ROUNDS + 1

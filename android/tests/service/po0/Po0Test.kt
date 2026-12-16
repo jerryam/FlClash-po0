@@ -143,6 +143,19 @@ class Po0RulesTest {
     }
 
     @Test
+    fun `a round is settled unless a token failed or still lacks its exit`() {
+        fun result(type: Po0ResultType, ip: String? = "1.2.3.4") = Po0Result(type, 1L, ip)
+        val applied = result(Po0ResultType.APPLIED)
+        assertEquals(setOf("applied 1.2.3.0/24"), po0SettledState(listOf(applied, applied)))
+        assertEquals(
+            setOf("applied 1.2.3.0/24", "disabled 1.2.3.0/24", "rejected "),
+            po0SettledState(listOf(applied, result(Po0ResultType.DISABLED), result(Po0ResultType.REJECTED, null))),
+        )
+        assertNull(po0SettledState(listOf(applied, result(Po0ResultType.ERROR))))
+        assertNull(po0SettledState(listOf(applied, result(Po0ResultType.NOT_APPLIED))))
+    }
+
+    @Test
     fun `compares whole slash 24s`() {
         assertTrue(samePo0C24("1.2.3.0/24", "1.2.3.99"))
         assertFalse(samePo0C24("1.2.4.0/24", "1.2.3.99"))
