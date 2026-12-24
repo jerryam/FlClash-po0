@@ -13,9 +13,13 @@ GroupsState currentGroupsState(Ref ref) {
   );
 }
 
+// po0: upstream lists hidden groups in global mode too. GLOBAL stays whatever its
+// flag says: the core hides its own, and global mode picks its exit there.
 Iterable<Group> _shownGroups(Mode mode, List<Group> groups) => switch (mode) {
   Mode.direct => const <Group>[],
-  Mode.global => groups,
+  Mode.global => groups.where(
+    (item) => item.hidden == false || item.name == GroupName.GLOBAL.name,
+  ),
   Mode.rule => groups.where((item) => item.hidden == false),
 };
 

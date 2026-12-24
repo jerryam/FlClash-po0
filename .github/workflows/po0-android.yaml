@@ -159,6 +159,7 @@ jobs:
         run: >-
           flutter analyze --no-fatal-infos
           lib/po0 test/po0 lib/main.dart lib/views/tools.dart
+          lib/providers/state/proxies.dart test/providers/state_derived_test.dart
 
       - name: Fetch CA certificates
         run: |
@@ -190,7 +191,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.native.build_assets = false' pubspec.yaml
-          flutter test test/po0
+          flutter test test/po0 test/providers/state_derived_test.dart
           cd android
           wrapper="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"
           test -f gradlew || { test -d "$wrapper" || flutter precache; cp -R "$wrapper/." .; }

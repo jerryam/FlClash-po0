@@ -53,7 +53,7 @@ po0 按请求的来源 IP 加白，所以请求必须从手机的真实网络发
 | `po0` | 上游正式版 + po0 改动，所有构建都出自这里 |
 | `lib/po0/`、`android/service/…/po0/`、`Po0Module.kt`、`Po0Plugin.kt` | po0 的全部代码 |
 | `test/po0/`、`android/tests/service/po0/` | po0 的测试，每次构建都会跑 |
-| 上游原有文件 | 只加了几行接入：`main.dart`、`views/tools.dart`、`MainActivity.kt`、`ServiceModules.kt` |
+| 上游原有文件 | 只加了几行接入：`main.dart`、`views/tools.dart`、`MainActivity.kt`、`ServiceModules.kt`；`providers/state/proxies.dart` 让全局模式不列隐藏分组（GLOBAL 除外） |
 
 包名 `com.follow.clash.po0`、应用名「FlClash po0」和应用内更新源在 CI 打包时替换，不改仓库里的文件，
 所以合并上游时这几处不会冲突，可以和官方 FlClash 同时安装。
