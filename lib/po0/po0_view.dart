@@ -385,11 +385,7 @@ class Po0View extends ConsumerWidget {
     final status = ref.watch(po0StatusProvider);
     return BaseScaffold(
       title: 'po0 加白',
-      body: ListView(
-        padding: const EdgeInsets.symmetric(horizontal: 16).copyWith(
-          top: context.sectionsTopPadding,
-          bottom: 16 + context.bottomInset,
-        ),
+      body: SectionsView(
         children: [
           _statusSection(settings, status),
           _settingsSection(settings),

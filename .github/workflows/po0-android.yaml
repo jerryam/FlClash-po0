@@ -189,7 +189,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.rust_api.build_assets = false' pubspec.yaml
+          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.native.build_assets = false' pubspec.yaml
           flutter test test/po0
           cd android
           wrapper="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"

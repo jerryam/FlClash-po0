@@ -417,7 +417,7 @@ object Po0Firewall {
         val due = synchronized(lock) {
             reconnects.take(now(), allowed = schedule.afterSwitch && services.isNotEmpty())
         }
-        if (due) Core.resetNetwork()
+        if (due) Core.updateNetwork(dns = null, interfaceChanged = true)
     }
 
     private suspend fun whitelist(entry: Po0Token, timeouts: Po0Timeouts): Po0Result {
